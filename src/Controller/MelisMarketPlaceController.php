@@ -53,6 +53,39 @@ class MelisMarketPlaceController extends MelisAbstractActionController
     }
 
     /**
+     * Droit d'outil Marketplace, vérifié côté serveur sur les actions de données.
+     */
+    private function hasToolAccess()
+    {
+        try {
+            return (bool) $this->getServiceManager()->get('MelisCoreRights')->canAccess(self::MELIS_KEY);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * Lecture HTTP du catalogue distant bornée : timeout court, pas de suivi de redirection,
+     * taille de réponse plafonnée.
+     */
+    private function remoteGet($url, $maxBytes = 4194304)
+    {
+        $context = stream_context_create([
+            'http' => ['timeout' => 5, 'follow_location' => 0],
+        ]);
+        $data = @file_get_contents($url, false, $context, 0, $maxBytes);
+        return $data === false ? null : $data;
+    }
+
+    /**
+     * Un nom de module Melis est purement alphanumérique.
+     */
+    private function sanitizeModuleName($module)
+    {
+        return preg_replace('/[^A-Za-z0-9]/', '', (string) $module);
+    }
+
+    /**
      * Handles the display of the tool
      *
      * @return \Laminas\View\Model\ViewModel
@@ -64,6 +97,16 @@ class MelisMarketPlaceController extends MelisAbstractActionController
 
         $view = new ViewModel();
         $view->melisKey = $melisKey;
+
+        /** Droit d'outil exigé côté serveur. */
+        if (!$this->hasToolAccess()) {
+            $view->marketNotAccessible = true;
+            $view->searchForm = null;
+            $view->packageGroupData = null;
+            $view->isUpdatablePlatform = false;
+            return $view;
+        }
+
         $view->isUpdatablePlatform = $this->allowUpdate();
 
         if (!$this->isMarketplaceAccessible()) {
@@ -75,7 +118,7 @@ class MelisMarketPlaceController extends MelisAbstractActionController
         $config = $this->getServiceManager()->get('MelisConfig');
         $searchForm = $config->getItem('melismarketplace_toolstree_section/forms/melis_market_place_search');
 
-        $packageGroupData = @file_get_contents($url . '/get-package-group', true);
+        $packageGroupData = $this->remoteGet($url . '/get-package-group');
 
         try {
             $packageGroupData = Json::decode($packageGroupData, Json::TYPE_ARRAY);
@@ -88,10 +131,7 @@ class MelisMarketPlaceController extends MelisAbstractActionController
         $factory->setFormElementManager($formElements);
         $searchForm = $factory->createForm($searchForm);
 
-        set_time_limit(0);
-        ini_set('memory_limit', '-1');
-
-        $response = @file_get_contents($url . '/get-most-downloaded-packages');
+        $response = $this->remoteGet($url . '/get-most-downloaded-packages');
         try {
             $packages = Json::decode($response, Json::TYPE_ARRAY);
         } catch (\Exception $e) {
@@ -133,7 +173,8 @@ class MelisMarketPlaceController extends MelisAbstractActionController
     {
         $melisKey = $this->params()->fromRoute('melisKey', $this->params()->fromQuery('melisKey'), null);
 
-        return $melisKey;
+        /** Réutilisé dans plusieurs vues : forme bornée. */
+        return preg_replace('/[^a-zA-Z0-9_-]/', '', (string) $melisKey);
     }
 
     /**
@@ -167,6 +208,15 @@ class MelisMarketPlaceController extends MelisAbstractActionController
         $melisKey = $this->getMelisKey();
         $packageId = (int) $this->params()->fromQuery('packageId', null);
 
+        /** Droit d'outil exigé côté serveur. */
+        if (!$this->hasToolAccess()) {
+            $view = new ViewModel();
+            $view->melisKey = $melisKey;
+            $view->packageId = $packageId;
+            $view->marketNotAccessible = false;
+            return $view;
+        }
+
         if (!$this->isMarketplaceAccessible()) {
             $view = new ViewModel();
             $view->melisKey = $melisKey;
@@ -177,11 +227,8 @@ class MelisMarketPlaceController extends MelisAbstractActionController
             $view->marketNotAccessible = false;
             return $view;
         }
-        set_time_limit(0);
-        ini_set('memory_limit', '-1');
-
         $marketPlaceStatus = $this->checkStatusMarketPlace();
-        $response = @file_get_contents($url . '/get-package/' . $packageId);
+        $response = $this->remoteGet($url . '/get-package/' . $packageId);
         try {
             $package = Json::decode($response, Json::TYPE_ARRAY);
         } catch (\Exception $e) {
@@ -220,14 +267,14 @@ class MelisMarketPlaceController extends MelisAbstractActionController
             }
         }
 
-        $response = @file_get_contents($url . '/get-most-downloaded-packages');
+        $response = $this->remoteGet($url . '/get-most-downloaded-packages');
         try {
             $packages = Json::decode($response, Json::TYPE_ARRAY);
         } catch (\Exception $e) {
             $packages = null;
         }
 
-        $isModuleInstalled = (bool) $this->isModuleInstalled($package['packageModuleName']);
+        $isModuleInstalled = (bool) $this->isModuleInstalled($package['packageModuleName'] ?? '');
 
         if ($isModuleInstalled) {
             $currentVersion = $moduleSvc->getModulesAndVersions($module)['version'];
@@ -353,6 +400,15 @@ class MelisMarketPlaceController extends MelisAbstractActionController
     public function moduleListAction()
     {
         $view = new ViewModel();
+
+        /** Droit d'outil exigé côté serveur. */
+        if (!$this->hasToolAccess()) {
+            $view->setTerminal(true);
+            $view->marketNotAccessible = true;
+            $view->isUpdatablePlatform = false;
+            return $view;
+        }
+
         $view->isUpdatablePlatform = $this->allowUpdate();
 
         if (!$this->isMarketplaceAccessible()) {
@@ -424,6 +480,20 @@ class MelisMarketPlaceController extends MelisAbstractActionController
         /**@var HttpRequest $request*/
         $request = $this->getRequest();
 
+        /** Droit d'outil exigé côté serveur. */
+        if (!$this->hasToolAccess()) {
+            $view = new ViewModel();
+            $view->setTerminal(true);
+            $view->bundles = [];
+            $view->isBundleOnly = false;
+            $view->itemCountPerPage = 0;
+            $view->pageCount = 0;
+            $view->currentPageNumber = 1;
+            $view->pagination = null;
+            $view->isUpdatablePlatform = false;
+            return $view;
+        }
+
         if ($request->isPost()) {
             $post = $this->getTool()->sanitizeRecursive($request->getPost(), [], true);
 
@@ -476,16 +546,20 @@ class MelisMarketPlaceController extends MelisAbstractActionController
         $group = isset($request->getQuery()['group']) ? (string) $request->getQuery()['group'] : null;
         $bundle = isset($post['bundle']) ? $post['bundle'] : null;
 
+        /**
+         * Chaque segment placé dans l'URL serveur→serveur est borné/encodé.
+         */
+        $search = rawurlencode((string) $search);
+        $order = strtolower((string) $order) === 'asc' ? 'asc' : 'desc';
+        $orderBy = preg_replace('/[^A-Za-z0-9_]/', '', (string) $orderBy) ?: 'mp_total_downloads';
+        $group = preg_replace('/[^A-Za-z0-9_-]/', '', (string) $group);
+        $bundle = preg_replace('/[^0-9]/', '', (string) $bundle);
 
-        set_time_limit(0);
-        ini_set('memory_limit', '-1');
-
-        $search = urlencode($search);
         $requestJsonUrl = $this->getMelisPackagistServer() . '/get-packages/page/' . $page . '/search/' . $search
             . '/item_per_page/' . $itemPerPage . '/order/' . $order . '/order_by/' . $orderBy . '/status/1' . '/group/' . $group
             . '/bundle/' . $bundle;
 
-        $serverPackages = @file_get_contents($requestJsonUrl);
+        $serverPackages = $this->remoteGet($requestJsonUrl);
         try {
             $serverPackages = Json::decode($serverPackages, Json::TYPE_ARRAY);
         } catch (\Exception $e) {
@@ -791,7 +865,8 @@ class MelisMarketPlaceController extends MelisAbstractActionController
             foreach ($objects as $object) {
                 if ($object != "." && $object != "..") {
                     if (!is_writable($dirPath . "/" . $object)) {
-                        chmod($dirPath . "/" . $object, 0777);
+                        /** 0755. */
+                        chmod($dirPath . "/" . $object, 0755);
                     }
                     if (filetype($dirPath . "/" . $object) == "dir") {
                         $this->deleteDir($dirPath . "/" . $object);
@@ -810,6 +885,10 @@ class MelisMarketPlaceController extends MelisAbstractActionController
      */
     public function isPackageDirectoryRemovableAction()
     {
+        /** Droit d'outil exigé. */
+        if (!$this->hasToolAccess()) {
+            return new JsonModel(['success' => 0, 'title' => '', 'message' => 'Forbidden']);
+        }
         $success = 0;
         $message = 'tr_melis_marketplace_package_directory_removable_ko';
         /**@var HttpRequest $request*/
@@ -864,7 +943,10 @@ class MelisMarketPlaceController extends MelisAbstractActionController
             $module = isset($post['module']) ? $post['module'] : '';
             $modulePath = $moduleSvc->getModulePath($module);
 
-            chmod($modulePath, 0777);
+            /**
+             * Dossier de code PHP : 0755.
+             */
+            chmod($modulePath, 0755);
 
             if ($this->hasDirRights($modulePath)) {
                 $success = 1;
@@ -954,6 +1036,10 @@ class MelisMarketPlaceController extends MelisAbstractActionController
      */
     public function isModuleExistsAction()
     {
+        /** Droit d'outil exigé. */
+        if (!$this->hasToolAccess()) {
+            return new JsonModel(['module' => '', 'isExist' => 0]);
+        }
         $isExist = 0;
         $module = '';
         /**@var HttpRequest $request*/
@@ -1045,6 +1131,10 @@ class MelisMarketPlaceController extends MelisAbstractActionController
      */
     public function getModuleTablesAction()
     {
+        /** Liste tables + fichiers dbdeploy — droit d'outil exigé. */
+        if (!$this->hasToolAccess()) {
+            return new JsonModel(['tables' => [], 'files' => []]);
+        }
         /**@var HttpRequest $request*/
         $request = $this->getRequest();
         $module = $this->getTool()->sanitize($request->getPost('module'));
@@ -1484,14 +1574,16 @@ class MelisMarketPlaceController extends MelisAbstractActionController
         $view->modules = serialize($moduleList);
         $view->downloadedPackages = $data;
 
+        /** Droit d'outil exigé côté serveur. */
+        if (!$this->hasToolAccess()) {
+            return $view;
+        }
+
         if (!$this->isMarketplaceAccessible()) {
             return $view;
         }
 
-        set_time_limit(0);
-        ini_set('memory_limit', '-1');
-
-        $downloadedmodulesData = @file_get_contents($url);
+        $downloadedmodulesData = $this->remoteGet($url);
         try {
             $packages = json_decode($downloadedmodulesData, true);
         } catch (\Exception $e) {
@@ -1539,6 +1631,12 @@ class MelisMarketPlaceController extends MelisAbstractActionController
             return new JsonModel(['success' => false, 'message' => 'Forbidden']);
         }
 
+        /** Mutation → POST uniquement. */
+        if (!$this->getRequest()->isPost()) {
+            $this->getResponse()->setStatusCode(405);
+            return new JsonModel(['success' => false, 'message' => 'POST required']);
+        }
+
         $composerSvc = $this->getServiceManager()->get('MelisComposerService');
         $composerSvc->dumpAutoload();
         exit;
@@ -1550,6 +1648,14 @@ class MelisMarketPlaceController extends MelisAbstractActionController
             $view = new ViewModel();
             $view->setTerminal(true);
             $this->getResponse()->setStatusCode(403);
+            return $view;
+        }
+
+        /** Mutation → POST uniquement. */
+        if (!$this->getRequest()->isPost()) {
+            $view = new ViewModel();
+            $view->setTerminal(true);
+            $this->getResponse()->setStatusCode(405);
             return $view;
         }
 
@@ -1593,7 +1699,7 @@ class MelisMarketPlaceController extends MelisAbstractActionController
             'MelisFront',
         ];
 
-        $serverPackages = @file_get_contents($requestJsonUrl);
+        $serverPackages = $this->remoteGet($requestJsonUrl);
         try {
             $serverPackages = json_decode($serverPackages, true);
         } catch (\Exception $e) {
@@ -1745,6 +1851,10 @@ class MelisMarketPlaceController extends MelisAbstractActionController
      */
     public function isModuleActiveAction()
     {
+        /** Droit d'outil exigé. */
+        if (!$this->hasToolAccess()) {
+            return new JsonModel(['active' => false]);
+        }
         $active = false;
         /**@var HttpRequest $request*/
         $request = $this->getRequest();
@@ -1809,9 +1919,17 @@ class MelisMarketPlaceController extends MelisAbstractActionController
      */
     public function getSetupModuleFormAction()
     {
+        /**
+         * Étape du flux d'installation — même privilège que siteInstall/productDo,
+         * + validation stricte du nom de module.
+         */
+        if (!$this->isPlatformAdmin()) {
+            $this->getResponse()->setStatusCode(403);
+            return new JsonModel(['success' => 0, 'message' => 'Forbidden']);
+        }
         /**@var HttpRequest $request*/
         $request = $this->getRequest();
-        $module = $request->getPost('module', $this->params()->fromRoute('module'));
+        $module = $this->sanitizeModuleName($request->getPost('module', $this->params()->fromRoute('module')));
         $action = $request->getPost('action', $this->params()->fromRoute('module', static::ACTION_DOWNLOAD)) === self::ACTION_REQUIRE
             ? self::ACTION_DOWNLOAD : self::ACTION_DOWNLOAD;
 
@@ -1831,9 +1949,14 @@ class MelisMarketPlaceController extends MelisAbstractActionController
      */
     public function validateSetupFormAction()
     {
+        /** Cf. getSetupModuleFormAction. */
+        if (!$this->isPlatformAdmin()) {
+            $this->getResponse()->setStatusCode(403);
+            return new JsonModel(['success' => 0, 'message' => 'Forbidden']);
+        }
         /**@var HttpRequest $request*/
         $request = $this->getRequest();
-        $module = $request->getPost('module', $this->params()->fromRoute('module'));
+        $module = $this->sanitizeModuleName($request->getPost('module', $this->params()->fromRoute('module')));
         $action = $request->getPost('action', $this->params()->fromRoute('module', static::ACTION_DOWNLOAD)) === self::ACTION_REQUIRE
             ? self::ACTION_DOWNLOAD : self::ACTION_DOWNLOAD;
 
@@ -1860,9 +1983,16 @@ class MelisMarketPlaceController extends MelisAbstractActionController
      */
     public function submitSetupFormAction()
     {
+        /**
+         * Même privilège que `siteInstallAction` (administrateur de la plateforme).
+         */
+        if (!$this->isPlatformAdmin()) {
+            $this->getResponse()->setStatusCode(403);
+            return new JsonModel(['success' => 0, 'message' => 'Forbidden']);
+        }
         /**@var HttpRequest $request*/
         $request = $this->getRequest();
-        $module = $request->getPost('module', $this->params()->fromRoute('module'));
+        $module = $this->sanitizeModuleName($request->getPost('module', $this->params()->fromRoute('module')));
         $action = $request->getPost('action', $this->params()->fromRoute('module', static::ACTION_DOWNLOAD)) === self::ACTION_REQUIRE
             ? self::ACTION_DOWNLOAD : self::ACTION_DOWNLOAD;
 
