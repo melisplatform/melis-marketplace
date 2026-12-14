@@ -443,6 +443,28 @@ class MelisMarketPlaceSiteService extends MelisGeneralService
      *
      * @return array
      */
+    /**
+     * Seuls les callbacks documentés de MelisMarketPlaceSiteInstall sont invocables depuis
+     * la config `download` d'un paquet.
+     */
+    private const ALLOWED_CONFIG_CALLBACKS = [
+        'incrementCurrentPageId',
+        'incrementCurrentTemplateId',
+        'triggerEvent',
+        'getFieldValue',
+        'getPageId',
+        'getTemplateId',
+    ];
+
+    /**
+     * Échappement SQL d'une valeur destinée à un littéral entre quotes simples
+     * (backslash inclus).
+     */
+    private function escapeSqlValue($value)
+    {
+        return addcslashes((string) $value, "\\'\"\0");
+    }
+
     protected function createInsertSql($tables, $parentTable = null)
     {
         $sql = '';
@@ -461,9 +483,9 @@ class MelisMarketPlaceSiteService extends MelisGeneralService
                         foreach ($payload as $field => $value) {
                             $recursionSql = '';
 
-                            // escape
+                            // escape — backslash inclus
                             if (!is_array($value)) {
-                                $value = str_replace(["'", '"'], ["\'", '\"'], $value);
+                                $value = $this->escapeSqlValue($value);
                             }
                           
                             if (!in_array($field, [Melis::RELATION, Site::THEN, Melis::PRIMARY_KEY])) {
@@ -478,8 +500,12 @@ class MelisMarketPlaceSiteService extends MelisGeneralService
 
                                     $fn = current(array_keys($value));
                                     $args = $value[$fn];
+                                    /** Callback whitelisté + résultat échappé. */
+                                    if (!in_array($fn, self::ALLOWED_CONFIG_CALLBACKS, true)) {
+                                        continue;
+                                    }
                                     $fields .= "`$field`, ";
-                                    $fieldValues .= "'" . $this->$fn($args) . "', ";
+                                    $fieldValues .= "'" . $this->escapeSqlValue($this->$fn($args)) . "', ";
                                 } else {
                                     $fields .= "`$field`, ";
                                     $fieldValues .= "'$value', ";
@@ -555,13 +581,14 @@ class MelisMarketPlaceSiteService extends MelisGeneralService
                     $this->sendEvent('melis_marketplace_site_install_inserted_id', ['table_name' => $table, 'id' => $insertedId, 'sql' => $sql]);
 
                     // Execute set callbacks in the configuration array table
+                    // Callbacks whitelistés (cf. ALLOWED_CONFIG_CALLBACKS)
                     if (isset($transact[Site::THEN])) {
                         foreach ($transact[Site::THEN] as $fnOrKey => $fn) {
-                            if (is_string($fn)) {
+                            if (is_string($fn) && in_array($fn, self::ALLOWED_CONFIG_CALLBACKS, true)) {
                                 $this->$fn();
                             }
 
-                            if (is_array($fn)) {
+                            if (is_array($fn) && in_array($fnOrKey, self::ALLOWED_CONFIG_CALLBACKS, true)) {
                                 $this->$fnOrKey($fn);
                             }
                         }
@@ -825,8 +852,14 @@ class MelisMarketPlaceSiteService extends MelisGeneralService
         $returnField = $args[static::VAL_RETURN_FIELD];
 
         if ($table && $field && $value && $returnField) {
-            $sql = "SELECT $returnField FROM `$table` WHERE `$field` = '$value' LIMIT 1;";
-            $result = $this->getAdapter()->query($sql, DbAdapter::QUERY_MODE_EXECUTE)->toArray();
+            /** Identifiants whitelistés + valeur liée. */
+            foreach ([$table, $field, $returnField] as $identifier) {
+                if (!preg_match('/^[A-Za-z0-9_]+$/', (string) $identifier)) {
+                    return null;
+                }
+            }
+            $sql = "SELECT `$returnField` FROM `$table` WHERE `$field` = ? LIMIT 1;";
+            $result = $this->getAdapter()->query($sql, [$value])->toArray();
             $value = current($result)[$returnField] ?? null;
 
             return $value;
@@ -873,11 +906,12 @@ class MelisMarketPlaceSiteService extends MelisGeneralService
 
         if ($siteId && $pageName && $return) {
 
+            /** Paramètres liés. */
             $transaction = "SELECT $return FROM `$melisCmsPageTree` " .
                 "LEFT JOIN `$melisCmsPagePublished` ON `tree_page_id` = `page_id` WHERE " .
-                "`tree_father_page_id` = $siteId AND `page_name` = '$pageName';";
+                "`tree_father_page_id` = ? AND `page_name` = ?;";
 
-            if ($result = $this->getAdapter()->query($transaction, DbAdapter::QUERY_MODE_EXECUTE)->toArray()) {
+            if ($result = $this->getAdapter()->query($transaction, [(int) $siteId, $pageName])->toArray()) {
                 $pageId = current($result)[$return] ?? null;
             }
         }
@@ -903,9 +937,10 @@ class MelisMarketPlaceSiteService extends MelisGeneralService
         $templateId = null;
 
         if ($siteId && $templateName && $return) {
-            $transaction = "SELECT $return FROM `$melisCmsTemplates` WHERE `tpl_site_id` = $siteId AND `tpl_name` = '$templateName'";
+            /** Paramètres liés. */
+            $transaction = "SELECT $return FROM `$melisCmsTemplates` WHERE `tpl_site_id` = ? AND `tpl_name` = ?";
 
-            if ($result = $this->getAdapter()->query($transaction, DbAdapter::QUERY_MODE_EXECUTE)->toArray()) {
+            if ($result = $this->getAdapter()->query($transaction, [(int) $siteId, $templateName])->toArray()) {
                 $templateId = current($result)[$return] ?? null;
             }
         }
